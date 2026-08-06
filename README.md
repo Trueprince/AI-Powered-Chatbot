@@ -88,8 +88,21 @@ pip install -r requirements.txt
 Or manually:
 
 ```bash
-pip install streamlit faiss-cpu sentence-transformers mistralai pypdf python-docx numpy requests
+pip install streamlit faiss-cpu sentence-transformers pypdf python-docx numpy requests python-dotenv
 ```
+
+---
+
+## 3. Configure the Mistral API Key
+
+The key is read from the `MISTRAL_API_KEY` environment variable (a local `.env`
+file is loaded automatically). Copy the template and fill in your own key:
+
+```bash
+cp .env.example .env
+```
+
+`.env` is git-ignored — never commit it.
 
 ---
 

@@ -1,12 +1,16 @@
+import html
 import os
 import requests
 import streamlit as st
 import faiss
 import numpy as np
 
+from dotenv import load_dotenv
 from pypdf import PdfReader
 from docx import Document
 from sentence_transformers import SentenceTransformer
+
+load_dotenv()
 
 # ─────────────────────────────────────────────
 # IMAGE ICON (embedded base64)
@@ -289,7 +293,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-MISTRAL_API_KEY = "V999JhJr6o9fizfX48o5AQwtLCRpY1Po"
+MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "")
 MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
 EMBEDDING_DIM = 384
 
@@ -411,6 +415,10 @@ def search(query: str, top_k: int = 5, folder_filter: str = "All"):
 
 
 def ask_llm(question: str, results, folder: str) -> str:
+    if not MISTRAL_API_KEY:
+        raise RuntimeError(
+            "MISTRAL_API_KEY is not set. Add it to your environment or a local .env file."
+        )
     context_blocks = []
     for i, (text, meta) in enumerate(results, start=1):
         context_blocks.append(
@@ -479,11 +487,15 @@ def render_sources(results):
 
     cards_html = ""
     for idx, meta in unique:
-        folder_tag = f' &nbsp;·&nbsp; 📁 {meta["folder"]}' if meta.get("folder") else ""
+        folder_tag = (
+            f' &nbsp;·&nbsp; 📁 {html.escape(str(meta["folder"]))}'
+            if meta.get("folder")
+            else ""
+        )
         cards_html += f"""
         <div class="source-card">
             <div class="source-dot"></div>
-            <span>📄 <b>{meta['source']}</b> &nbsp;·&nbsp; p. <b>{meta['page']}</b>{folder_tag}</span>
+            <span>📄 <b>{html.escape(str(meta['source']))}</b> &nbsp;·&nbsp; p. <b>{html.escape(str(meta['page']))}</b>{folder_tag}</span>
         </div>"""
 
     st.markdown(
@@ -497,11 +509,15 @@ def render_sources_from_history(sources_data):
         return
     cards_html = ""
     for item in sources_data:
-        folder_tag = f' &nbsp;·&nbsp; 📁 {item["folder"]}' if item.get("folder") else ""
+        folder_tag = (
+            f' &nbsp;·&nbsp; 📁 {html.escape(str(item["folder"]))}'
+            if item.get("folder")
+            else ""
+        )
         cards_html += f"""
         <div class="source-card">
             <div class="source-dot"></div>
-            <span>📄 <b>{item['source']}</b> &nbsp;·&nbsp; p. <b>{item['page']}</b>{folder_tag}</span>
+            <span>📄 <b>{html.escape(str(item['source']))}</b> &nbsp;·&nbsp; p. <b>{html.escape(str(item['page']))}</b>{folder_tag}</span>
         </div>"""
 
     st.markdown(
@@ -579,7 +595,14 @@ else:
             with st.spinner("Searching knowledge base…"):
                 results = search(query, folder_filter=folder)
                 if results:
-                    answer = ask_llm(query, results, folder)
+                    try:
+                        answer = ask_llm(query, results, folder)
+                    except RuntimeError as e:
+                        answer = str(e)
+                        results = []
+                    except requests.RequestException:
+                        answer = "The answer service is unavailable right now. Please try again."
+                        results = []
                 else:
                     answer = "I couldn't find any relevant information in the selected knowledge base."
                     results = []
