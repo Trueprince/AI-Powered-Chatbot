@@ -1,12 +1,11 @@
 import os
-import requests
 import streamlit as st
 import faiss
-import numpy as np
 
-from pypdf import PdfReader
-from docx import Document
 from sentence_transformers import SentenceTransformer
+
+import core
+from core import EMBEDDING_DIM
 
 # ─────────────────────────────────────────────
 # IMAGE ICON (embedded base64)
@@ -289,9 +288,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
-MISTRAL_API_KEY = "V999JhJr6o9fizfX48o5AQwtLCRpY1Po"
-MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
-EMBEDDING_DIM = 384
+MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "")
 
 # ─────────────────────────────────────────────
 # MODEL (cached)
@@ -319,149 +316,29 @@ if "doc_store" not in st.session_state:
 # ─────────────────────────────────────────────
 # HELPERS
 # ─────────────────────────────────────────────
-def normalize(vectors: np.ndarray) -> np.ndarray:
-    vectors = np.array(vectors).astype("float32")
-    faiss.normalize_L2(vectors)
-    return vectors
-
-
-def load_pdf(file_path: str):
-    reader = PdfReader(file_path)
-    pages = []
-    for i, page in enumerate(reader.pages, start=1):
-        text = page.extract_text()
-        if text:
-            pages.append({"page": i, "text": text})
-    return pages
-
-
-def load_other(file_path: str):
-    ext = os.path.splitext(file_path)[1].lower()
-    if ext == ".txt":
-        with open(file_path, "r", encoding="utf-8") as f:
-            return [{"page": 1, "text": f.read()}]
-    if ext in (".docx", ".doc"):
-        doc = Document(file_path)
-        return [{"page": 1, "text": "\n".join(p.text for p in doc.paragraphs)}]
-    return []
-
-
-def chunk_pages(pages, chunk_size: int = 250):
-    chunks = []
-    for p in pages:
-        words = p["text"].split()
-        for i in range(0, len(words), chunk_size):
-            chunk = " ".join(words[i : i + chunk_size]).strip()
-            if chunk:
-                chunks.append({"text": chunk, "page": p["page"]})
-    return chunks
-
-
-def load_all_documents():
-    all_chunks = []
-    for root, _, files in os.walk(DATA_DIR):
-        files.sort()
-        rel = os.path.relpath(root, DATA_DIR)
-        folder = "" if rel == "." else rel.split(os.sep)[0]
-        for file in files:
-            path = os.path.join(root, file)
-            if file.lower().endswith(".pdf"):
-                pages = load_pdf(path)
-            elif file.lower().endswith((".txt", ".docx", ".doc")):
-                pages = load_other(path)
-            else:
-                continue
-            for c in chunk_pages(pages):
-                c["source"] = file
-                c["folder"] = folder
-                all_chunks.append(c)
-    return all_chunks
-
-
 def index_all():
-    chunks = load_all_documents()
-    if not chunks:
-        raise ValueError("No documents found in the /data folder.")
-    texts = [c["text"] for c in chunks]
-    embeddings = normalize(model.encode(texts, show_progress_bar=False))
-    idx = faiss.IndexFlatIP(EMBEDDING_DIM)
-    idx.add(embeddings)
-    st.session_state.faiss_index = idx
-    st.session_state.doc_store = [
-        {"text": c["text"], "source": c["source"], "page": c["page"], "folder": c["folder"]}
-        for c in chunks
-    ]
+    index, doc_store = core.build_index(model, DATA_DIR)
+    st.session_state.faiss_index = index
+    st.session_state.doc_store = doc_store
 
 
 def search(query: str, top_k: int = 5, folder_filter: str = "All"):
-    q_vec = normalize(model.encode([query]))
-    scores, indices = st.session_state.faiss_index.search(q_vec, top_k * 3)
-    results = []
-    for i in indices[0]:
-        if i == -1:
-            continue
-        item = st.session_state.doc_store[i]
-        if folder_filter and folder_filter != "All":
-            if item["folder"] != folder_filter:
-                continue
-        results.append((item["text"], item))
-        if len(results) >= top_k:
-            break
-    return results
+    return core.search(
+        model,
+        st.session_state.faiss_index,
+        st.session_state.doc_store,
+        query,
+        top_k=top_k,
+        folder_filter=folder_filter,
+    )
 
 
 def ask_llm(question: str, results, folder: str) -> str:
-    context_blocks = []
-    for i, (text, meta) in enumerate(results, start=1):
-        context_blocks.append(
-            f"[{meta['source']}] Page: {meta['page']}\n{text}"
-        )
-    context = "\n\n".join(context_blocks)
-    scope = (
-        f"Answer from '{folder}' knowledge base only."
-        if folder != "All"
-        else "Answer using all available knowledge bases."
-    )
-    payload = {
-        "model": "mistral-large-latest",
-        "temperature": 0.2,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are Knowledge Assistant, an intelligent document assistant. "
-                    f"{scope} "
-                    "Use ONLY the provided context. Be precise and concise. "
-                    "When you use information from a source, cite it inline using "
-                    "the document name, e.g. [filename.pdf]. "
-                    "If the answer is not in the context, say you don't know."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"CONTEXT:\n{context}\n\nQUESTION:\n{question}",
-            },
-        ],
-    }
-    r = requests.post(
-        MISTRAL_URL,
-        headers={
-            "Authorization": f"Bearer {MISTRAL_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=60,
-    )
-    r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"]
+    return core.ask_llm(question, results, folder, MISTRAL_API_KEY)
 
 
 def get_folders():
-    folders = ["All"]
-    for f in sorted(os.listdir(DATA_DIR)):
-        if os.path.isdir(os.path.join(DATA_DIR, f)):
-            folders.append(f)
-    return folders
+    return core.get_folders(DATA_DIR)
 
 # ─────────────────────────────────────────────
 # SOURCE RENDERERS
@@ -469,16 +346,8 @@ def get_folders():
 def render_sources(results):
     if not results:
         return
-    seen = set()
-    unique = []
-    for i, (_, meta) in enumerate(results, start=1):
-        key = (meta["source"], meta["page"])
-        if key not in seen:
-            seen.add(key)
-            unique.append((i, meta))
-
     cards_html = ""
-    for idx, meta in unique:
+    for meta in core.unique_sources(results):
         folder_tag = f' &nbsp;·&nbsp; 📁 {meta["folder"]}' if meta.get("folder") else ""
         cards_html += f"""
         <div class="source-card">
@@ -587,18 +456,7 @@ else:
             st.markdown(answer)
             render_sources(results)
 
-        seen = set()
-        sources_data = []
-        for i, (_, meta) in enumerate(results, start=1):
-            key = (meta["source"], meta["page"])
-            if key not in seen:
-                seen.add(key)
-                sources_data.append({
-                    "idx": i,
-                    "source": meta["source"],
-                    "page": meta["page"],
-                    "folder": meta.get("folder", ""),
-                })
+        sources_data = core.unique_sources(results)
 
         st.session_state.chat.append({
             "role": "assistant",
