@@ -61,6 +61,18 @@ Agent/
 
 ---
 
+# Running Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+Tests cover `core.py` (document loading, chunking, indexing, search, LLM payload
+building) and report coverage for it.
+
+---
+
 # Requirements
 
 * Python 3.11
