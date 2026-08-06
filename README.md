@@ -109,6 +109,19 @@ Expected output:
 
 ---
 
+# Configuration
+
+The Mistral API key is read from the `MISTRAL_API_KEY` environment variable
+(falling back to a `MISTRAL_API_KEY=...` entry in a local `.env` file):
+
+```bash
+export MISTRAL_API_KEY=your_key_here
+```
+
+Set `LOG_LEVEL=DEBUG` for more verbose application logs.
+
+---
+
 # Running the Application
 
 Start the Streamlit app:

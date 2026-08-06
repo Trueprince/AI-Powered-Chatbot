@@ -1,3 +1,4 @@
+import logging
 import os
 import requests
 import streamlit as st
@@ -7,6 +8,12 @@ import numpy as np
 from pypdf import PdfReader
 from docx import Document
 from sentence_transformers import SentenceTransformer
+
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("knowledge_assistant")
 
 # ─────────────────────────────────────────────
 # IMAGE ICON (embedded base64)
@@ -287,11 +294,52 @@ st.markdown(f"""
 # ─────────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(DATA_DIR, exist_ok=True)
+try:
+    os.makedirs(DATA_DIR, exist_ok=True)
+except OSError as exc:
+    logger.exception("Could not create the data folder")
+    st.error(f"Could not create the data folder '{DATA_DIR}': {exc}")
+    st.stop()
 
-MISTRAL_API_KEY = "V999JhJr6o9fizfX48o5AQwtLCRpY1Po"
+
+def read_api_key() -> str:
+    """Read the Mistral API key from the environment, falling back to a .env file."""
+    key = os.environ.get("MISTRAL_API_KEY", "").strip()
+    if key:
+        return key
+    env_path = os.path.join(BASE_DIR, ".env")
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                name, sep, value = line.partition("=")
+                if sep and name.strip() == "MISTRAL_API_KEY":
+                    return value.strip().strip("'\"")
+    except FileNotFoundError:
+        logger.info("No .env file at %s", env_path)
+    except OSError as exc:
+        logger.warning("Could not read %s: %s", env_path, exc)
+    return ""
+
+
+MISTRAL_API_KEY = read_api_key()
 MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
 EMBEDDING_DIM = 384
+
+
+class DocumentLoadError(Exception):
+    """Raised when a single document cannot be parsed."""
+
+
+class IndexingError(Exception):
+    """Raised when the document index cannot be built."""
+
+
+class SearchError(Exception):
+    """Raised when a semantic search cannot be completed."""
+
+
+class LLMError(Exception):
+    """Raised when the Mistral API call fails or returns an unusable response."""
 
 # ─────────────────────────────────────────────
 # MODEL (cached)
@@ -300,7 +348,15 @@ EMBEDDING_DIM = 384
 def load_model():
     return SentenceTransformer("all-MiniLM-L6-v2")
 
-model = load_model()
+try:
+    model = load_model()
+except Exception as exc:
+    logger.exception("Failed to load the embedding model")
+    st.error(
+        "Could not load the embedding model 'all-MiniLM-L6-v2'. "
+        f"Check your network connection and installation. Details: {exc}"
+    )
+    st.stop()
 
 # ─────────────────────────────────────────────
 # SESSION STATE
@@ -326,23 +382,41 @@ def normalize(vectors: np.ndarray) -> np.ndarray:
 
 
 def load_pdf(file_path: str):
-    reader = PdfReader(file_path)
+    try:
+        reader = PdfReader(file_path)
+    except Exception as exc:
+        raise DocumentLoadError(f"Could not open PDF: {exc}") from exc
+
     pages = []
+    failed_pages = []
     for i, page in enumerate(reader.pages, start=1):
-        text = page.extract_text()
+        try:
+            text = page.extract_text()
+        except Exception as exc:
+            failed_pages.append(i)
+            logger.warning("Could not extract text from %s page %s: %s", file_path, i, exc)
+            continue
         if text:
             pages.append({"page": i, "text": text})
+
+    if failed_pages and not pages:
+        raise DocumentLoadError(
+            f"No text could be extracted (failed pages: {failed_pages})"
+        )
     return pages
 
 
 def load_other(file_path: str):
     ext = os.path.splitext(file_path)[1].lower()
-    if ext == ".txt":
-        with open(file_path, "r", encoding="utf-8") as f:
-            return [{"page": 1, "text": f.read()}]
-    if ext in (".docx", ".doc"):
-        doc = Document(file_path)
-        return [{"page": 1, "text": "\n".join(p.text for p in doc.paragraphs)}]
+    try:
+        if ext == ".txt":
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                return [{"page": 1, "text": f.read()}]
+        if ext in (".docx", ".doc"):
+            doc = Document(file_path)
+            return [{"page": 1, "text": "\n".join(p.text for p in doc.paragraphs)}]
+    except Exception as exc:
+        raise DocumentLoadError(f"Could not read {ext or 'file'}: {exc}") from exc
     return []
 
 
@@ -358,49 +432,91 @@ def chunk_pages(pages, chunk_size: int = 250):
 
 
 def load_all_documents():
+    """Return (chunks, failures) where failures is a list of (file, reason).
+
+    A document that cannot be parsed is skipped but always reported back to the
+    caller so the failure surfaces in the UI instead of being lost.
+    """
     all_chunks = []
-    for root, _, files in os.walk(DATA_DIR):
+    failures = []
+    try:
+        walker = list(os.walk(DATA_DIR))
+    except OSError as exc:
+        raise IndexingError(f"Could not read the data folder '{DATA_DIR}': {exc}") from exc
+
+    for root, _, files in walker:
         files.sort()
         rel = os.path.relpath(root, DATA_DIR)
         folder = "" if rel == "." else rel.split(os.sep)[0]
         for file in files:
             path = os.path.join(root, file)
-            if file.lower().endswith(".pdf"):
-                pages = load_pdf(path)
-            elif file.lower().endswith((".txt", ".docx", ".doc")):
-                pages = load_other(path)
-            else:
+            try:
+                if file.lower().endswith(".pdf"):
+                    pages = load_pdf(path)
+                elif file.lower().endswith((".txt", ".docx", ".doc")):
+                    pages = load_other(path)
+                else:
+                    continue
+            except DocumentLoadError as exc:
+                logger.warning("Skipping %s: %s", path, exc)
+                failures.append((os.path.join(folder, file) if folder else file, str(exc)))
                 continue
             for c in chunk_pages(pages):
                 c["source"] = file
                 c["folder"] = folder
                 all_chunks.append(c)
-    return all_chunks
+    return all_chunks, failures
 
 
 def index_all():
-    chunks = load_all_documents()
+    """Build the FAISS index and return the list of documents that were skipped."""
+    chunks, failures = load_all_documents()
     if not chunks:
-        raise ValueError("No documents found in the /data folder.")
+        if failures:
+            details = "; ".join(f"{name}: {reason}" for name, reason in failures)
+            raise IndexingError(f"No document could be read. {details}")
+        raise IndexingError("No documents found in the /data folder.")
+
     texts = [c["text"] for c in chunks]
-    embeddings = normalize(model.encode(texts, show_progress_bar=False))
-    idx = faiss.IndexFlatIP(EMBEDDING_DIM)
-    idx.add(embeddings)
+    try:
+        embeddings = normalize(model.encode(texts, show_progress_bar=False))
+        idx = faiss.IndexFlatIP(EMBEDDING_DIM)
+        idx.add(embeddings)
+    except Exception as exc:
+        raise IndexingError(f"Could not build the vector index: {exc}") from exc
+
     st.session_state.faiss_index = idx
     st.session_state.doc_store = [
         {"text": c["text"], "source": c["source"], "page": c["page"], "folder": c["folder"]}
         for c in chunks
     ]
+    logger.info("Indexed %d chunks (%d documents skipped)", len(chunks), len(failures))
+    return failures
 
 
 def search(query: str, top_k: int = 5, folder_filter: str = "All"):
-    q_vec = normalize(model.encode([query]))
-    scores, indices = st.session_state.faiss_index.search(q_vec, top_k * 3)
+    index = st.session_state.faiss_index
+    doc_store = st.session_state.doc_store
+    if index.ntotal == 0 or not doc_store:
+        raise SearchError("The knowledge base is empty. Index your documents first.")
+
+    try:
+        q_vec = normalize(model.encode([query]))
+        scores, indices = index.search(q_vec, min(top_k * 3, index.ntotal))
+    except Exception as exc:
+        raise SearchError(f"Semantic search failed: {exc}") from exc
+
     results = []
     for i in indices[0]:
         if i == -1:
             continue
-        item = st.session_state.doc_store[i]
+        if i >= len(doc_store):
+            logger.error("Index entry %s is out of range for the document store", i)
+            raise SearchError(
+                "The vector index and the document store are out of sync. "
+                "Re-index your documents."
+            )
+        item = doc_store[i]
         if folder_filter and folder_filter != "All":
             if item["folder"] != folder_filter:
                 continue
@@ -411,6 +527,12 @@ def search(query: str, top_k: int = 5, folder_filter: str = "All"):
 
 
 def ask_llm(question: str, results, folder: str) -> str:
+    if not MISTRAL_API_KEY:
+        raise LLMError(
+            "MISTRAL_API_KEY is not set. Export it in your environment before "
+            "starting the app."
+        )
+
     context_blocks = []
     for i, (text, meta) in enumerate(results, start=1):
         context_blocks.append(
@@ -443,22 +565,47 @@ def ask_llm(question: str, results, folder: str) -> str:
             },
         ],
     }
-    r = requests.post(
-        MISTRAL_URL,
-        headers={
-            "Authorization": f"Bearer {MISTRAL_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json=payload,
-        timeout=60,
-    )
-    r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"]
+    try:
+        r = requests.post(
+            MISTRAL_URL,
+            headers={
+                "Authorization": f"Bearer {MISTRAL_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=60,
+        )
+    except requests.Timeout as exc:
+        raise LLMError("The Mistral API did not respond within 60 seconds.") from exc
+    except requests.RequestException as exc:
+        raise LLMError(f"Could not reach the Mistral API: {exc}") from exc
+
+    if not r.ok:
+        detail = r.text.strip()[:500]
+        logger.error("Mistral API returned %s: %s", r.status_code, detail)
+        raise LLMError(f"Mistral API error {r.status_code}: {detail or r.reason}")
+
+    try:
+        body = r.json()
+    except ValueError as exc:
+        raise LLMError("The Mistral API returned a non-JSON response.") from exc
+
+    try:
+        return body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        logger.error("Unexpected Mistral API payload: %s", body)
+        raise LLMError("The Mistral API returned an unexpected response shape.") from exc
 
 
 def get_folders():
     folders = ["All"]
-    for f in sorted(os.listdir(DATA_DIR)):
+    try:
+        entries = sorted(os.listdir(DATA_DIR))
+    except OSError as exc:
+        logger.exception("Could not list the data folder")
+        st.error(f"Could not read the data folder '{DATA_DIR}': {exc}")
+        return folders
+    for f in entries:
         if os.path.isdir(os.path.join(DATA_DIR, f)):
             folders.append(f)
     return folders
@@ -518,14 +665,18 @@ with st.sidebar:
     if st.button("⊕  Index Documents"):
         with st.spinner("Indexing documents…"):
             try:
-                index_all()
+                failures = index_all()
                 st.session_state.indexed = True
                 st.session_state.chat = []
                 st.success("Documents indexed successfully!")
-            except ValueError as e:
+                for name, reason in failures:
+                    st.warning(f"Skipped {name}: {reason}")
+            except IndexingError as e:
+                logger.exception("Indexing failed")
                 st.error(str(e))
             except Exception as e:
-                st.error(f"Indexing failed: {e}")
+                logger.exception("Unexpected error while indexing")
+                st.error(f"Indexing failed unexpectedly: {e}")
 
     st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
 
@@ -576,16 +727,30 @@ else:
             st.markdown(query)
 
         with st.chat_message("assistant"):
-            with st.spinner("Searching knowledge base…"):
-                results = search(query, folder_filter=folder)
-                if results:
-                    answer = ask_llm(query, results, folder)
-                else:
-                    answer = "I couldn't find any relevant information in the selected knowledge base."
-                    results = []
+            failed = False
+            try:
+                with st.spinner("Searching knowledge base…"):
+                    results = search(query, folder_filter=folder)
+                    if results:
+                        answer = ask_llm(query, results, folder)
+                    else:
+                        answer = "I couldn't find any relevant information in the selected knowledge base."
+            except (SearchError, LLMError) as e:
+                logger.exception("Could not answer the question")
+                results = []
+                answer = f"Sorry, I couldn't answer that: {e}"
+                failed = True
+            except Exception as e:
+                logger.exception("Unexpected error while answering the question")
+                results = []
+                answer = f"Sorry, something went wrong: {e}"
+                failed = True
 
-            st.markdown(answer)
-            render_sources(results)
+            if failed:
+                st.error(answer)
+            else:
+                st.markdown(answer)
+                render_sources(results)
 
         seen = set()
         sources_data = []
